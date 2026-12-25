@@ -70,6 +70,7 @@ Staging URL: **https://jungjungsik.github.io/profilo/**
 Workflows live in `.github/workflows/`:
 - `ci.yml` — runs tests on every PR and push to main
 - `deploy.yml` — deploys to GitHub Pages on every push to main (zero secrets needed)
+- `supabase-keep-alive.yml` — pings Supabase every 6 hours so the free-plan project is not paused (setup steps in the file header)
 
 ---
 

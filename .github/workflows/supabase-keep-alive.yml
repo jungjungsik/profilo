@@ -1,0 +1,157 @@
+name: Supabase Keep-Alive
+
+# Supabase pauses free-plan projects that see too little database activity over
+# a week; this project got a pause warning on 2026-12-23.
+#   https://supabase.com/docs/guides/platform/free-project-pausing
+#
+# Every 6 hours this workflow:
+#   1. Restores the project if it is already paused (needs SUPABASE_ACCESS_TOKEN).
+#   2. Sends a heartbeat: one write (keep_alive_ping RPC) and one read.
+#
+# Setup required before this works:
+#   - Apply supabase/migrations/20261226000000_keep_alive_heartbeat.sql.
+#   - Add repository secrets SUPABASE_URL and SUPABASE_ANON_KEY.
+#   - Optional: SUPABASE_ACCESS_TOKEN, for auto-restore. Prefer a token scoped to
+#     this project only. Without it, a paused project must be resumed by hand.
+
+on:
+  schedule:
+    # Off the hour, to avoid GitHub's top-of-hour scheduling congestion.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+# Talks only to Supabase, so GITHUB_TOKEN needs no access.
+permissions: {}
+
+concurrency:
+  group: supabase-keep-alive
+  cancel-in-progress: false
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    # Leaves room for the ~20 min restore wait plus heartbeat retries.
+    timeout-minutes: 40
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+    steps:
+      - name: Restore the project if it is paused
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL}" ] || [ -z "${SUPABASE_ANON_KEY}" ]; then
+            echo "::error::SUPABASE_URL and SUPABASE_ANON_KEY secrets must both be set."
+            exit 1
+          fi
+          if [ -z "${SUPABASE_ACCESS_TOKEN}" ]; then
+            echo "::warning::SUPABASE_ACCESS_TOKEN is not set; skipping auto-restore. A paused project must be resumed from the dashboard."
+            exit 0
+          fi
+
+          REF=$(printf '%s' "${SUPABASE_URL}" | sed -E 's#^https://([a-z0-9]+)\.supabase\.co/?$#\1#')
+          if ! [[ "${REF}" =~ ^[a-z0-9]{20}$ ]]; then
+            echo "::error::Could not derive the project ref from SUPABASE_URL (expected https://<ref>.supabase.co)."
+            exit 1
+          fi
+          API="https://api.supabase.com/v1/projects/${REF}"
+          BODY="${RUNNER_TEMP}/management.json"
+
+          # Sets CODE to the HTTP status (000 on network failure or timeout).
+          management() {
+            : > "${BODY}"
+            CODE=$(curl -sS --max-time 30 -o "${BODY}" -w '%{http_code}' \
+              -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" "$@") || CODE=000
+          }
+
+          # Outages say nothing about the project itself, so they must not block
+          # the heartbeat. Any other failure (bad token, missing scope) must.
+          bail_out() {
+            cat "${BODY}"; echo
+            case "${CODE}" in
+              000|408|429|5??)
+                echo "::warning::$1: transient Management API error (HTTP ${CODE}). Continuing to the heartbeat."
+                exit 0
+                ;;
+              *)
+                echo "::error::$1 failed (HTTP ${CODE}). Check the token's permissions and expiry."
+                exit 1
+                ;;
+            esac
+          }
+
+          management "${API}"
+          [ "${CODE}" = "200" ] || bail_out "Project status check"
+          STATUS=$(jq -r '.status' "${BODY}")
+          echo "Project status: ${STATUS}"
+
+          case "${STATUS}" in
+            ACTIVE_HEALTHY)
+              exit 0
+              ;;
+            INACTIVE)
+              echo "::warning::Project is paused; requesting a restore."
+              management -X POST "${API}/restore"
+              case "${CODE}" in
+                2??) ;;
+                *) bail_out "Project restore" ;;
+              esac
+              ;;
+            COMING_UP|RESTORING|RESTARTING)
+              echo "Project is already starting; waiting for it."
+              ;;
+            *)
+              echo "::warning::Nothing to restore in status ${STATUS}. Continuing to the heartbeat."
+              exit 0
+              ;;
+          esac
+
+          # Wait up to ~20 minutes, riding out transient errors along the way.
+          DEADLINE=$((SECONDS + 1200))
+          while [ "${SECONDS}" -lt "${DEADLINE}" ]; do
+            sleep 30
+            management "${API}"
+            case "${CODE}" in
+              200) STATUS=$(jq -r '.status' "${BODY}") ;;
+              000|408|429|5??) STATUS="unknown (HTTP ${CODE})" ;;
+              *) bail_out "Project status check" ;;
+            esac
+            echo "Project status: ${STATUS}"
+            if [ "${STATUS}" = "ACTIVE_HEALTHY" ]; then
+              echo "::notice::Project is active again."
+              exit 0
+            fi
+          done
+          [ "${CODE}" = "200" ] || bail_out "Project status check"
+          echo "::error::Project was not ACTIVE_HEALTHY after 20 minutes (last status: ${STATUS})."
+          exit 1
+
+      - name: Heartbeat (write + read)
+        run: |
+          set -euo pipefail
+          BASE="${SUPABASE_URL%/}/rest/v1"
+          BODY="${RUNNER_TEMP}/heartbeat.json"
+
+          # Usage: call <label> <curl args...>
+          call() {
+            local label="$1" code attempt
+            shift
+            for attempt in 1 2 3 4 5; do
+              : > "${BODY}"
+              code=$(curl -sS --max-time 30 -o "${BODY}" -w '%{http_code}' \
+                -H "apikey: ${SUPABASE_ANON_KEY}" \
+                -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" \
+                "$@") || code=000
+              echo "${label}: HTTP ${code} (attempt ${attempt}/5)"
+              [ "${code}" != "200" ] || return 0
+              [ "${attempt}" -eq 5 ] || sleep 30
+            done
+            cat "${BODY}"; echo
+            echo "::error::${label} failed (HTTP ${code})."
+            return 1
+          }
+
+          call "write keep_alive_ping" -X POST \
+            -H "Content-Type: application/json" -d '{}' \
+            "${BASE}/rpc/keep_alive_ping"
+          call "read public_profiles" "${BASE}/public_profiles?select=slug&limit=1"
